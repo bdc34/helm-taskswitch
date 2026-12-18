@@ -51,6 +51,46 @@
     (should (eq (get-text-property 0 'face tab-row)
                 'helm-taskswitch-label-browser))))
 
+;; Going back to the window helm-taskswitch was started from.
+
+(defmacro hts-test-with-return-state (&rest body)
+  "Run BODY with fresh window tracking and no real KWin script."
+  `(let ((helm-taskswitch-backend 'kwin)
+         (helm-taskswitch-return-on-quit t)
+         helm-taskswitch--emacs-active
+         helm-taskswitch--last-other-window
+         helm-taskswitch--return-window
+         ran)
+     (cl-letf (((symbol-function 'helm-taskswitch--ensure-kwin-script) #'ignore)
+               ((symbol-function 'helm-taskswitch--kwin)
+                (lambda (&rest args) (push args ran))))
+       ,@body)))
+
+(ert-deftest hts-quit-returns-to-the-window-before-emacs ()
+  (hts-test-with-return-state
+   (helm-taskswitch--window-activated "{a}" "1" "1")
+   (helm-taskswitch--remember-return-window)
+   ;; Emacs takes the focus while helm is open.
+   (helm-taskswitch--window-activated "{e}" (number-to-string (emacs-pid)) "1")
+   (helm-taskswitch--return-to-window)
+   (should (equal ran '(("Run" "0_{a}" ""))))))
+
+(ert-deftest hts-quit-stays-in-emacs-when-started-there ()
+  (hts-test-with-return-state
+   (helm-taskswitch--window-activated "{a}" "1" "1")
+   (helm-taskswitch--window-activated "{e}" (number-to-string (emacs-pid)) "1")
+   (helm-taskswitch--remember-return-window)
+   (helm-taskswitch--return-to-window)
+   (should-not ran)))
+
+(ert-deftest hts-panels-are-not-a-window-to-return-to ()
+  (hts-test-with-return-state
+   (helm-taskswitch--window-activated "{a}" "1" "1")
+   (helm-taskswitch--window-activated "{panel}" "2" "0")
+   (helm-taskswitch--remember-return-window)
+   (helm-taskswitch--return-to-window)
+   (should (equal ran '(("Run" "0_{a}" ""))))))
+
 (ert-deftest hts-wmctrl-focus-only-activates ()
   (let ((helm-taskswitch-backend 'wmctrl)
         (helm-taskswitch-wmctrl-path "/usr/bin/wmctrl")

@@ -137,6 +137,15 @@ It is called with the title and returns the string to show."
   :group 'helm-taskswitch
   :type 'hook)
 
+(defcustom helm-taskswitch-return-on-quit t
+  "Whether quitting `helm-taskswitch' goes back to the window you came from.
+When non-nil and `helm-taskswitch' was started from another
+application's window, quitting helm with C-g activates
+that window again instead of leaving you in Emacs.  Only the `kwin'
+backend supports this."
+  :group 'helm-taskswitch
+  :type 'boolean)
+
 (defgroup helm-taskswitch-faces nil
   "Customize the appearance of `helm-taskswitch'."
   :prefix "helm-taskswitch-"
@@ -476,6 +485,109 @@ window is worse than raising none."
   "Helm source of browser tabs sent by the helm-taskswitch extension.")
 
 
+;; Going back to the window `helm-taskswitch' was started from.
+;;
+;; KWin has no D-Bus call that tells which window is active, so a small
+;; KWin script reports every activation to Emacs over D-Bus.
+
+(defconst helm-taskswitch--dbus-path "/org/gnu/Emacs/HelmTaskswitch")
+(defconst helm-taskswitch--dbus-interface "org.gnu.Emacs.HelmTaskswitch")
+(defconst helm-taskswitch--kwin-script-name "helm-taskswitch-active-window"
+  "Plugin name of the KWin script that reports window activations.")
+
+(defvar helm-taskswitch--kwin-script-loaded nil
+  "Non-nil once this Emacs has loaded its KWin script.")
+
+(defvar helm-taskswitch--emacs-active nil
+  "Non-nil when the active desktop window belongs to this Emacs.")
+
+(defvar helm-taskswitch--last-other-window nil
+  "KWin id of the last active window that is not from this Emacs.")
+
+(defvar helm-taskswitch--return-window nil
+  "KWin id of the window to go back to when helm is quit, or nil.")
+
+(defun helm-taskswitch--window-activated (uuid pid normal)
+  "Record that KWin activated the window UUID owned by process PID.
+NORMAL is \"1\" for normal windows and dialogs.  All are strings.
+This is the D-Bus method the KWin script calls."
+  (setq helm-taskswitch--emacs-active
+        (equal pid (number-to-string (emacs-pid))))
+  (when (and (not helm-taskswitch--emacs-active)
+             (equal normal "1")
+             (not (string-empty-p uuid)))
+    (setq helm-taskswitch--last-other-window uuid))
+  :ignore)
+
+(defun helm-taskswitch--kwin-script-source ()
+  "Return the KWin script that reports window activations to this Emacs."
+  (format "function report(w) {
+    callDBus(%S, %S, %S, \"WindowActivated\",
+             w ? w.internalId.toString() : \"\",
+             w ? String(w.pid) : \"\",
+             (w && (w.normalWindow || w.dialog)) ? \"1\" : \"0\");
+}
+workspace.windowActivated.connect(report);
+report(workspace.activeWindow);
+"
+          (dbus-get-unique-name :session)
+          helm-taskswitch--dbus-path
+          helm-taskswitch--dbus-interface))
+
+(defun helm-taskswitch--kwin-scripting (method &rest args)
+  "Call METHOD with ARGS on KWin's scripting D-Bus interface."
+  (apply #'dbus-call-method :session "org.kde.KWin" "/Scripting"
+         "org.kde.kwin.Scripting" method args))
+
+(defun helm-taskswitch--ensure-kwin-script ()
+  "Load the KWin script that reports window activations, unless loaded.
+KWin drops its scripts when it restarts, so ask it each time."
+  (unless (and helm-taskswitch--kwin-script-loaded
+               (helm-taskswitch--kwin-scripting
+                "isScriptLoaded" helm-taskswitch--kwin-script-name))
+    (dbus-register-method :session dbus-service-emacs
+                          helm-taskswitch--dbus-path
+                          helm-taskswitch--dbus-interface
+                          "WindowActivated"
+                          #'helm-taskswitch--window-activated
+                          t)
+    ;; A script left by an earlier Emacs reports to a name that is gone.
+    (helm-taskswitch--kwin-scripting
+     "unloadScript" helm-taskswitch--kwin-script-name)
+    (let ((file (make-temp-file "helm-taskswitch-" nil ".js"
+                                (helm-taskswitch--kwin-script-source))))
+      (unwind-protect
+          (progn
+            (helm-taskswitch--kwin-scripting
+             "loadScript" file helm-taskswitch--kwin-script-name)
+            (helm-taskswitch--kwin-scripting "start"))
+        ;; KWin reads the file after `start' returns.
+        (run-at-time 5 nil #'delete-file file)))
+    (setq helm-taskswitch--kwin-script-loaded t)))
+
+(defun helm-taskswitch--remember-return-window ()
+  "Note which window to go back to if helm is quit.
+That is no window when Emacs is already the active one."
+  (setq helm-taskswitch--return-window nil)
+  (when (and helm-taskswitch-return-on-quit
+             (eq helm-taskswitch-backend 'kwin))
+    (with-demoted-errors "helm-taskswitch: cannot track the active window: %S"
+      (helm-taskswitch--ensure-kwin-script)
+      (unless helm-taskswitch--emacs-active
+        (setq helm-taskswitch--return-window
+              helm-taskswitch--last-other-window)))))
+
+(defun helm-taskswitch--return-to-window ()
+  "Activate the window `helm-taskswitch' was started from, if any.
+Runs from `helm-quit-hook'."
+  (when helm-taskswitch--return-window
+    (let ((id helm-taskswitch--return-window))
+      (setq helm-taskswitch--return-window nil)
+      (with-demoted-errors "helm-taskswitch: cannot go back to the window: %S"
+        ;; "0_" is the window runner's activate action.
+        (helm-taskswitch--kwin "Run" (concat "0_" id) "")))))
+
+
 ;;;###autoload
 (defun helm-taskswitch ()
   "Use helm to switch between tasks (X11 windows, buffers or recentf)."
@@ -484,19 +596,24 @@ window is worse than raising none."
   ;; Listen for the browser extension, if browser tabs are set up.
   (when (featurep 'helm-taskswitch-browser)
     (helm-taskswitch-browser-ensure-started))
+  ;; Before Emacs takes the focus.
+  (helm-taskswitch--remember-return-window)
   (select-frame-set-input-focus (window-frame (selected-window)))
   (make-frame-visible)
   (unless helm-source-buffers-list
    (setq helm-source-buffers-list
           (helm-make-source "Buffers" 'helm-source-buffers)))
-  (helm :sources '(helm-taskswitch-source-x-windows
-                   helm-taskswitch-source-browser-tabs
-                   helm-source-buffers-list
-                   helm-source-recentf
-                   ;;helm-chrome-history-source
-                   helm-source-buffer-not-found)
-        :buffer "*helm-taskswitch*"
-        :truncate-lines t))
+  ;; Bound only for this session, so other helm commands are unaffected.
+  (let ((helm-quit-hook (cons #'helm-taskswitch--return-to-window
+                              helm-quit-hook)))
+    (helm :sources '(helm-taskswitch-source-x-windows
+                     helm-taskswitch-source-browser-tabs
+                     helm-source-buffers-list
+                     helm-source-recentf
+                     ;;helm-chrome-history-source
+                     helm-source-buffer-not-found)
+          :buffer "*helm-taskswitch*"
+          :truncate-lines t)))
 
 
 ;; Local Variables:

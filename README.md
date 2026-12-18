@@ -24,6 +24,11 @@ run ``` emacsclient -n -e '(helm-taskswitch)' ```
 
 On KDE Plasma this is a custom shortcut in System Settings → Shortcuts.
 
+If you quit helm with `C-g`, you go back to the window you pressed the
+hot key in, instead of staying in Emacs. This works with the `kwin`
+backend only; set `helm-taskswitch-return-on-quit` to `nil` to turn it
+off.
+
 ### Browser tabs
 A lot of tasks are done in browser tabs. But they are not accessable
 to task switchers. I definitly need to switch between browser tabs to
